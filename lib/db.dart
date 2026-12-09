@@ -71,6 +71,26 @@ class Db {
     return d;
   }
 
+  /// Tutte le scritture a più passi passano da qui (correzione del 09.12.2026).
+  /// Inizio, scritture e fine partono in UNA sola chiamata: Android può fermare il lavoro in
+  /// sottofondo in qualsiasi momento, e con le tre chiamate separate di prima una scrittura
+  /// restava aperta e teneva l'archivio occupato finché l'app non veniva chiusa del tutto
+  /// (rotella infinita al rientro). Non usare mai `transaction()` né `commit()`.
+  Batch _lotto(Database d) => d.batch()..execute('BEGIN IMMEDIATE');
+
+  Future<void> _salva(Database d, Batch b) async {
+    b.execute('COMMIT');
+    try {
+      await b.apply(noResult: true);
+    } catch (_) {
+      // Una scrittura fallita a metà: si annulla tutto, niente resta aperto.
+      try {
+        await d.execute('ROLLBACK');
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
   /// Per i test: database in memoria.
   Future<void> openForTest() async {
     _opening = null;
@@ -256,34 +276,34 @@ class Db {
   Future<void> removeAccount(int id) async {
     final d = await db;
     // Tutto o niente: uno spegnimento a metà lasciava email di una casella che non c'è più.
-    await d.transaction((t) async {
-      for (final tab in [
-        'messages',
-        'blocked',
-        'unsubs',
-        'acc_status',
-        'folder_sync',
-        'scheduled',
-        'pending_ops',
-        'push_log',
-        'moved',
-        'folder_roles',
-      ]) {
-        await t.delete(tab, where: 'account_id=?', whereArgs: [id]);
-      }
-      await t.delete('accounts', where: 'id=?', whereArgs: [id]);
-    });
+    final b = _lotto(d);
+    for (final tab in [
+      'messages',
+      'blocked',
+      'unsubs',
+      'acc_status',
+      'folder_sync',
+      'scheduled',
+      'pending_ops',
+      'push_log',
+      'moved',
+      'folder_roles',
+    ]) {
+      b.delete(tab, where: 'account_id=?', whereArgs: [id]);
+    }
+    b.delete('accounts', where: 'id=?', whereArgs: [id]);
+    await _salva(d, b);
     await Notify.deleteChannel(id);
     notifyChanged();
   }
 
   Future<void> reorderAccounts(List<int> ids) async {
     final d = await db;
-    final b = d.batch();
+    final b = _lotto(d);
     for (var i = 0; i < ids.length; i++) {
       b.update('accounts', {'position': i}, where: 'id=?', whereArgs: [ids[i]]);
     }
-    await b.commit(noResult: true);
+    await _salva(d, b);
     notifyChanged();
   }
 
@@ -432,7 +452,7 @@ class Db {
   Future<void> upsertMessages(List<Msg> list, {Set<int>? pending}) async {
     if (list.isEmpty) return;
     final d = await db;
-    final b = d.batch();
+    final b = _lotto(d);
     for (final m in list) {
       final row = m.toRow();
       b.rawInsert(
@@ -482,7 +502,7 @@ class Db {
         ],
       );
     }
-    await b.commit(noResult: true);
+    await _salva(d, b);
     notifyChanged();
   }
 
@@ -648,7 +668,7 @@ class Db {
     bool seen,
   ) async {
     final d = await db;
-    final b = d.batch();
+    final b = _lotto(d);
     for (final u in uids) {
       b.update(
         'messages',
@@ -657,7 +677,7 @@ class Db {
         whereArgs: [accountId, folder, u],
       );
     }
-    await b.commit(noResult: true);
+    await _salva(d, b);
     notifyChanged();
   }
 
@@ -691,7 +711,7 @@ class Db {
     bool flagged,
   ) async {
     final d = await db;
-    final b = d.batch();
+    final b = _lotto(d);
     for (final u in uids) {
       b.update(
         'messages',
@@ -700,7 +720,7 @@ class Db {
         whereArgs: [accountId, folder, u],
       );
     }
-    await b.commit(noResult: true);
+    await _salva(d, b);
     notifyChanged();
   }
 
@@ -725,7 +745,7 @@ class Db {
   Future<void> markMoved(int accountId, Iterable<String> ids) async {
     final d = await db;
     final now = DateTime.now().millisecondsSinceEpoch;
-    final b = d.batch();
+    final b = _lotto(d);
     for (final id in ids) {
       if (id.isEmpty) continue;
       b.insert('moved', {
@@ -739,7 +759,7 @@ class Db {
       where: 'at<?',
       whereArgs: [now - const Duration(days: 3).inMilliseconds],
     );
-    await b.commit(noResult: true);
+    await _salva(d, b);
   }
 
   Future<bool> wasMoved(int accountId, String messageId) async {
@@ -833,7 +853,7 @@ class Db {
       where: 'account_id=? AND folder=? AND uid>=?',
       whereArgs: [accountId, folder, minUid],
     );
-    final b = d.batch();
+    final b = _lotto(d);
     var any = false;
     for (final r in rows) {
       final u = r['uid'] as int;
@@ -847,7 +867,7 @@ class Db {
       }
     }
     if (any) {
-      await b.commit(noResult: true);
+      await _salva(d, b);
       notifyChanged();
     }
   }
@@ -911,7 +931,7 @@ class Db {
       where: 'account_id=? AND folder=? AND uid<?',
       whereArgs: [accountId, folder, belowUid],
     );
-    final b = d.batch();
+    final b = _lotto(d);
     var changed = 0, removed = 0;
     for (final r in rows) {
       final u = r['uid'] as int;
@@ -940,7 +960,7 @@ class Db {
       }
     }
     if (changed + removed > 0) {
-      await b.commit(noResult: true);
+      await _salva(d, b);
       notifyChanged();
     }
     return (changed, removed);
@@ -1117,7 +1137,7 @@ class Db {
         jsonEncode(p),
       );
     }
-    final b = d.batch();
+    final b = _lotto(d);
     for (final t in const {'bloccati': 'blocked', 'disiscrizioni': 'unsubs'}.entries) {
       for (final r in ((m[t.key] ?? const []) as List).cast<Map>()) {
         final id = newId[r['account_id']];
@@ -1135,7 +1155,7 @@ class Db {
         conflictAlgorithm: ConflictAlgorithm.ignore,
       );
     }
-    await b.commit(noResult: true);
+    await _salva(d, b);
     notifyChanged();
   }
 
@@ -1449,21 +1469,16 @@ class Db {
       if (lastSync != null) 'last_sync': lastSync,
       if (clearError) 'last_error': null else if (error != null) 'last_error': error,
     };
-    await d.transaction((t) async {
-      await t.insert(
-        'acc_status',
-        {'account_id': accountId},
-        conflictAlgorithm: ConflictAlgorithm.ignore,
-      );
-      if (v.isNotEmpty) {
-        await t.update(
-          'acc_status',
-          v,
-          where: 'account_id=?',
-          whereArgs: [accountId],
-        );
-      }
-    });
+    final b = _lotto(d);
+    b.insert(
+      'acc_status',
+      {'account_id': accountId},
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
+    if (v.isNotEmpty) {
+      b.update('acc_status', v, where: 'account_id=?', whereArgs: [accountId]);
+    }
+    await _salva(d, b);
   }
 
   Future<Map<String, Object?>?> status(int accountId) async {

@@ -1622,7 +1622,11 @@ String friendlyError(Object e) {
   if (s.contains('HandshakeException') || s.contains('CERTIFICATE'))
     return 'Certificato del server non valido.';
   // Un'email scritta in un formato che non si riesce a leggere: niente codice tecnico.
-  if (e is FormatException || e is RangeError || s.contains('DatabaseException')) {
+  // L'archivio dell'app occupato o in errore non è un'email illeggibile: si dice com'è.
+  if (s.contains('DatabaseException')) {
+    return "L'archivio dell'app è occupato, riprova tra qualche secondo.";
+  }
+  if (e is FormatException || e is RangeError) {
     return 'Questa email non si riesce a leggere sul telefono. Puoi aprirla da Outlook o dal sito della casella.';
   }
   return s.length > 200 ? '${s.substring(0, 200)}…' : s;
